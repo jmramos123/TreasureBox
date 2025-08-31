@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "780510325664",
+    "project_id": "treasurebox-ead7d",
+    "storage_bucket": "treasurebox-ead7d.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:780510325664:android:954f90c2bfeca39b7212c5",
+        "android_client_info": {
+          "package_name": "com.example.treasurebox"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyALrGDIdZ-p7L8CU2D47Mxu1tDWZm3K3xA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:780510325664:android:d99040a38051be4e7212c5",
+        "android_client_info": {
+          "package_name": "io.flutter.mycollection"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyALrGDIdZ-p7L8CU2D47Mxu1tDWZm3K3xA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
