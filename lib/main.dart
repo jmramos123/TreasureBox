@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:provider/provider.dart';
@@ -10,8 +11,9 @@ import 'views/profile.dart';
 import 'views/auth/login_view.dart';
 import 'views/auth/register_view.dart';
 import 'views/auth/forgot_password_view.dart';
-import 'providers/auth_provider.dart';
+import 'providers/auth_provider.dart' as app_auth;
 import 'providers/localization_provider.dart';
+import 'providers/data_refresh_provider.dart';
 import 'firebase_options.dart';
 
 /// ThemeProvider holds current theme state and syncs with Firestore
@@ -25,65 +27,53 @@ class ThemeProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// load from Firestore (example assumes you have a currentUserId)
+  /// load from REST API
   Future<void> loadThemeFromFirestore(String userId) async {
     try {
-      final doc =
-          await FirebaseFirestore.instance.collection('users').doc(userId).get();
-      if (doc.exists && doc.data()!.containsKey('preferences')) {
-        final prefs = doc['preferences'] as Map<String, dynamic>;
-        final theme = prefs['theme'] ?? 'system';
-        if (theme == 'dark') {
-          _themeMode = ThemeMode.dark;
-        } else if (theme == 'light') {
-          _themeMode = ThemeMode.light;
-        } else {
-          _themeMode = ThemeMode.system;
-        }
-        notifyListeners();
-      }
+      print('DEBUG: Skipping theme loading for performance testing');
+      // Temporarily skip theme loading to test login performance
+      return;
     } catch (e) {
       // Handle offline or connectivity issues gracefully
-      print('Failed to load theme from Firestore: $e');
+      print('Failed to load theme from REST API: $e');
       // Keep current theme or use default
     }
-  }
-
-  /// save to Firestore
-  Future<void> saveThemeToFirestore(String userId) async {
-    String themeStr = _themeMode == ThemeMode.dark
-        ? 'dark'
-        : _themeMode == ThemeMode.light
-            ? 'light'
-            : 'system';
-
-    await FirebaseFirestore.instance.collection('users').doc(userId).set({
-      'preferences': {'theme': themeStr}
-    }, SetOptions(merge: true));
   }
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
 
-  // Configure Firestore for better mobile performance
-  FirebaseFirestore.instance.settings = const Settings(
-    persistenceEnabled: true,
-    cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
-  );
+  // Initialize Firebase with error handling
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    print('Firebase initialized successfully');
+  } catch (e) {
+    print('Firebase initialization error: $e');
+  }
 
-  // Add connection timeout settings for mobile
-  FirebaseFirestore.instance.enableNetwork();
+  // Configure Firestore for Android connectivity issues
+  try {
+    FirebaseFirestore.instance.settings = const Settings(
+      persistenceEnabled: false, // disable offline (safer for your case)
+      cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
+    );
+
+    await FirebaseFirestore.instance.enableNetwork();
+    print('DEBUG: Firestore configured successfully');
+  } catch (e) {
+    print('Firestore configuration error: $e');
+  }
 
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => ThemeProvider()),
-        ChangeNotifierProvider(create: (_) => AuthProvider()),
+        ChangeNotifierProvider(create: (_) => app_auth.AuthProvider()),
         ChangeNotifierProvider(create: (_) => LocalizationProvider()),
+        ChangeNotifierProvider(create: (_) => DataRefreshNotifier()),
       ],
       child: const MyApp(),
     ),
@@ -135,77 +125,32 @@ class AuthWrapper extends StatefulWidget {
 }
 
 class _AuthWrapperState extends State<AuthWrapper> {
-  bool _preferencesLoaded = false;
-
   @override
   Widget build(BuildContext context) {
-    return Consumer3<AuthProvider, ThemeProvider, LocalizationProvider>(
+    return Consumer3<app_auth.AuthProvider, ThemeProvider, LocalizationProvider>(
       builder: (context, authProvider, themeProvider, localizationProvider, child) {
         if (authProvider.isAuthenticated && authProvider.user != null) {
-          // If preferences haven't been loaded yet, load them and show loading screen
-          if (!_preferencesLoaded) {
-            _loadPreferences(authProvider.user!.uid, themeProvider, localizationProvider);
-            return Scaffold(
-              backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-              body: Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      Icons.inventory_2,
-                      size: 64,
-                      color: Theme.of(context).primaryColor,
-                    ),
-                    const SizedBox(height: 24),
-                    Text(
-                      'TreasureBox',
-                      style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: Theme.of(context).primaryColor,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    const CircularProgressIndicator(),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Loading your preferences...',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: Colors.grey[600],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }
-          // Preferences are loaded, show main app
+          // Load preferences in background (non-blocking)
+          _loadPreferencesInBackground(authProvider.user!.uid, themeProvider, localizationProvider);
+          
+          // Show main app immediately - no loading screen
           return const MainShell();
         } else {
-          // User not authenticated, reset preferences loaded state
-          _preferencesLoaded = false;
           return const LoginView();
         }
       },
     );
   }
 
-  Future<void> _loadPreferences(String userId, ThemeProvider themeProvider, LocalizationProvider localizationProvider) async {
-    try {
-      await Future.wait([
-        themeProvider.loadThemeFromFirestore(userId),
-        localizationProvider.loadLanguagePreference(),
-      ]);
-    } catch (e) {
-      // Handle connectivity issues gracefully
-      print('Failed to load preferences: $e');
-      // Continue with default values
-    }
-    
-    if (mounted) {
-      setState(() {
-        _preferencesLoaded = true;
-      });
-    }
+  void _loadPreferencesInBackground(String userId, ThemeProvider themeProvider, LocalizationProvider localizationProvider) {
+    // Load preferences in background without blocking the UI
+    Future.wait([
+      themeProvider.loadThemeFromFirestore(userId),
+      localizationProvider.loadLanguagePreference(),
+    ]).catchError((e) {
+      print('Background preference loading failed: $e');
+      return <void>[];
+    });
   }
 }
 

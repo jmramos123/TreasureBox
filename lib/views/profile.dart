@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 import 'dart:convert';
 import 'package:provider/provider.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:http/http.dart' as http;
 import '../main.dart'; // for ThemeProvider
 import '../providers/auth_provider.dart' as auth;
 import '../providers/localization_provider.dart';
@@ -105,16 +105,20 @@ class _ProfileViewState extends State<ProfileView> {
           const SizedBox(height: 8),
           SwitchListTile(
             value: isDark,
-            onChanged: (bool value) {
+            onChanged: (bool value) async {
               if (value) {
                 themeProvider.setTheme(ThemeMode.dark);
                 if (user?.uid != null) {
-                  themeProvider.saveThemeToFirestore(user!.uid);
+                  await _updateUserDataViaRestApi(user!.uid, {
+                    'preferences': {'theme': 'dark'}
+                  });
                 }
               } else {
                 themeProvider.setTheme(ThemeMode.light);
                 if (user?.uid != null) {
-                  themeProvider.saveThemeToFirestore(user!.uid);
+                  await _updateUserDataViaRestApi(user!.uid, {
+                    'preferences': {'theme': 'light'}
+                  });
                 }
               }
             },
@@ -246,10 +250,9 @@ class _ProfileViewState extends State<ProfileView> {
               final user = FirebaseAuth.instance.currentUser;
               if (user != null) {
                 await user.updatePhotoURL(urlController.text.trim().isEmpty ? null : urlController.text.trim());
-                await FirebaseFirestore.instance
-                    .collection('users')
-                    .doc(user.uid)
-                    .update({'photoURL': urlController.text.trim().isEmpty ? null : urlController.text.trim()});
+                
+                // Use REST API as primary method for Firestore update
+                await _updateUserDataViaRestApi(user.uid, {'photoURL': urlController.text.trim().isEmpty ? null : urlController.text.trim()});
               }
               if (context.mounted) Navigator.pop(context);
             },
@@ -286,10 +289,9 @@ class _ProfileViewState extends State<ProfileView> {
               final user = FirebaseAuth.instance.currentUser;
               if (user != null) {
                 await user.updateDisplayName(nameController.text.trim());
-                await FirebaseFirestore.instance
-                    .collection('users')
-                    .doc(user.uid)
-                    .update({'displayName': nameController.text.trim()});
+                
+                // Use REST API as primary method for Firestore update
+                await _updateUserDataViaRestApi(user.uid, {'displayName': nameController.text.trim()});
               }
               if (context.mounted) Navigator.pop(context);
             },
@@ -477,11 +479,8 @@ class _ProfileViewState extends State<ProfileView> {
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user != null) {
-        final collectionsSnapshot = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(user.uid)
-            .collection('collections')
-            .get();
+        // Use REST API instead of Firestore directly
+        final collectionsData = await _getCollectionsDataViaRestApi(user.uid);
 
         final data = {
           'user': {
@@ -501,30 +500,30 @@ class _ProfileViewState extends State<ProfileView> {
         int totalItems = 0;
         double totalValue = 0.0;
 
-        for (final collectionDoc in collectionsSnapshot.docs) {
-          final itemsSnapshot = await collectionDoc.reference.collection('items').get();
-          final items = itemsSnapshot.docs.map((item) {
-            final itemData = item.data();
-            final price = (itemData['price'] as num?)?.toDouble() ?? 0.0;
-            totalValue += price;
-            return {
-              'id': item.id,
-              'data': itemData,
-            };
-          }).toList();
+        for (final collection in collectionsData) {
+          final collectionId = collection['id'];
+          final itemsData = await _getCollectionItemsDataViaRestApi(user.uid, collectionId);
           
-          totalItems += items.length;
+          double collectionValue = 0.0;
+          for (final item in itemsData) {
+            final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+            collectionValue += price;
+          }
+          
+          totalItems += itemsData.length;
+          totalValue += collectionValue;
           
           (data['collections'] as List<Map<String, dynamic>>).add({
-            'id': collectionDoc.id,
-            'data': collectionDoc.data(),
-            'items': items,
-            'itemCount': items.length,
+            'id': collectionId,
+            'data': collection,
+            'items': itemsData,
+            'itemCount': itemsData.length,
+            'totalValue': collectionValue,
           });
         }
 
         data['summary'] = {
-          'totalCollections': collectionsSnapshot.docs.length,
+          'totalCollections': collectionsData.length,
           'totalItems': totalItems,
           'totalValue': totalValue,
         };
@@ -751,5 +750,163 @@ Thank you for using TreasureBox!
         ],
       ),
     );
+  }
+
+  // REST API method for updating user data
+  Future<void> _updateUserDataViaRestApi(String userId, Map<String, dynamic> updateData) async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Create update request data
+      final Map<String, dynamic> fieldsUpdate = {};
+      updateData.forEach((key, value) {
+        if (value == null) {
+          fieldsUpdate[key] = {'nullValue': null};
+        } else if (value is Map<String, dynamic>) {
+          // Handle nested objects like preferences
+          final Map<String, dynamic> mapFields = {};
+          value.forEach((subKey, subValue) {
+            if (subValue != null) {
+              mapFields[subKey] = {'stringValue': subValue.toString()};
+            } else {
+              mapFields[subKey] = {'nullValue': null};
+            }
+          });
+          fieldsUpdate[key] = {'mapValue': {'fields': mapFields}};
+        } else {
+          fieldsUpdate[key] = {'stringValue': value.toString()};
+        }
+      });
+      
+      final requestData = {
+        'fields': fieldsUpdate,
+      };
+      
+      // Update user document via REST API
+      final url = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId';
+      final response = await http.patch(
+        Uri.parse(url),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+        body: json.encode(requestData),
+      ).timeout(const Duration(seconds: 5));
+      
+      if (response.statusCode != 200) {
+        throw Exception('Failed to update user data: ${response.statusCode}');
+      }
+      
+      print('DEBUG: User data updated successfully via REST API');
+    } catch (e) {
+      print('ERROR: Failed to update user data via REST API: $e');
+      throw e;
+    }
+  }
+
+  // Get collections data via REST API
+  Future<List<Map<String, dynamic>>> _getCollectionsDataViaRestApi(String userId) async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Load collections from REST API
+      final collectionsUrl = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections';
+      final collectionsResponse = await http.get(
+        Uri.parse(collectionsUrl),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 5));
+      
+      if (collectionsResponse.statusCode != 200) {
+        throw Exception('Failed to load collections: ${collectionsResponse.statusCode}');
+      }
+      
+      final collectionsData = json.decode(collectionsResponse.body);
+      final List<Map<String, dynamic>> collections = [];
+      
+      if (collectionsData['documents'] != null) {
+        for (var doc in collectionsData['documents']) {
+          final docId = doc['name'].split('/').last;
+          collections.add({
+            'id': docId,
+            'name': doc['fields']['name']?['stringValue'] ?? 'Unnamed Collection',
+            'description': doc['fields']['description']?['stringValue'] ?? '',
+            'imageUrl': doc['fields']['imageUrl']?['stringValue'],
+            'createdAt': doc['fields']['createdAt']?['timestampValue'],
+          });
+        }
+      }
+      
+      print('DEBUG: Collections loaded for export via REST API: ${collections.length}');
+      return collections;
+    } catch (e) {
+      print('ERROR: Failed to load collections via REST API: $e');
+      rethrow;
+    }
+  }
+
+  // Get collection items data via REST API
+  Future<List<Map<String, dynamic>>> _getCollectionItemsDataViaRestApi(String userId, String collectionId) async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Load items from REST API
+      final itemsUrl = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections/$collectionId/items';
+      final itemsResponse = await http.get(
+        Uri.parse(itemsUrl),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 5));
+      
+      if (itemsResponse.statusCode != 200) {
+        throw Exception('Failed to load collection items: ${itemsResponse.statusCode}');
+      }
+      
+      final itemsData = json.decode(itemsResponse.body);
+      final List<Map<String, dynamic>> items = [];
+      
+      if (itemsData['documents'] != null) {
+        for (var doc in itemsData['documents']) {
+          final docId = doc['name'].split('/').last;
+          items.add({
+            'id': docId,
+            'title': doc['fields']['title']?['stringValue'] ?? 'Unnamed Item',
+            'description': doc['fields']['description']?['stringValue'] ?? '',
+            'price': doc['fields']['price']?['doubleValue'] ?? 0.0,
+            'condition': doc['fields']['condition']?['stringValue'] ?? '',
+            'imageUrl': doc['fields']['imageUrl']?['stringValue'],
+            'createdAt': doc['fields']['createdAt']?['timestampValue'],
+          });
+        }
+      }
+      
+      print('DEBUG: Collection items loaded for export via REST API: ${items.length}');
+      return items;
+    } catch (e) {
+      print('ERROR: Failed to load collection items via REST API: $e');
+      rethrow;
+    }
   }
 }

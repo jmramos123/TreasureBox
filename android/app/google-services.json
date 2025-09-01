@@ -12,7 +12,20 @@
           "package_name": "com.example.treasurebox"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "780510325664-e2km99che2f37s6gqaqotlokv2ed3luh.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.treasurebox",
+            "certificate_hash": "56ff75a4d4253e57a093393d66ca6135560067f1"
+          }
+        },
+        {
+          "client_id": "780510325664-o8ef3j0o6702j4tb1d5gs214v3ea6kj2.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyALrGDIdZ-p7L8CU2D47Mxu1tDWZm3K3xA"
@@ -20,7 +33,19 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "780510325664-o8ef3j0o6702j4tb1d5gs214v3ea6kj2.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "780510325664-gfpji842g99kic42rv344eqjmmk69ihd.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.example.treasurebox"
+              }
+            }
+          ]
         }
       }
     },
@@ -31,7 +56,12 @@
           "package_name": "io.flutter.mycollection"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "780510325664-o8ef3j0o6702j4tb1d5gs214v3ea6kj2.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyALrGDIdZ-p7L8CU2D47Mxu1tDWZm3K3xA"
@@ -39,7 +69,19 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "780510325664-o8ef3j0o6702j4tb1d5gs214v3ea6kj2.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "780510325664-gfpji842g99kic42rv344eqjmmk69ihd.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.example.treasurebox"
+              }
+            }
+          ]
         }
       }
     }

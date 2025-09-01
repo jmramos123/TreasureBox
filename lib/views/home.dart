@@ -1,8 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
-import '../providers/auth_provider.dart';
+import 'package:http/http.dart' as http;
+import 'dart:async';
+import 'dart:convert';
+import '../providers/auth_provider.dart' as app_auth;
 import '../providers/localization_provider.dart';
+import '../providers/data_refresh_provider.dart';
 
 class HomeView extends StatefulWidget {
   const HomeView({super.key});
@@ -12,9 +19,284 @@ class HomeView extends StatefulWidget {
 }
 
 class _HomeViewState extends State<HomeView> {
+  bool _isConnectivityTested = false;
+  bool _isUsingRestApi = false;
+  
+  // Cache streams to prevent rebuilding (except recent items which get fresh streams)
+  Stream<int>? _cachedTotalItemsStream;
+  Stream<double>? _cachedTotalValueStream;
+  
+  // StreamController for recent items to avoid completion issues
+  final StreamController<List<Map<String, dynamic>>> _recentItemsController = 
+      StreamController<List<Map<String, dynamic>>>.broadcast();
+  
+  Timer? _refreshTimer;
+  
+  // Shared cache for REST API data to avoid multiple calls
+  Map<String, dynamic>? _sharedDataCache;
+  DateTime? _cacheTimestamp;
+  static const Duration _cacheExpiry = Duration(minutes: 5);
+  
+  // Refresh counter to force data reload
+  int _refreshCounter = 0;
+  
+  @override
+  void initState() {
+    super.initState();
+    // Test connectivity for real Android devices
+    if (!kIsWeb && !_isConnectivityTested) {
+      _testAndFixConnectivity();
+    }
+    
+    // Initialize streams once
+    _initializeStreams();
+    
+    // Listen for data refresh notifications from other views
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final dataRefreshNotifier = Provider.of<DataRefreshNotifier>(context, listen: false);
+      dataRefreshNotifier.addListener(_onDataRefreshNotified);
+    });
+  }
+  
+  @override
+  void dispose() {
+    final dataRefreshNotifier = Provider.of<DataRefreshNotifier>(context, listen: false);
+    dataRefreshNotifier.removeListener(_onDataRefreshNotified);
+    _refreshTimer?.cancel();
+    _recentItemsController.close();
+    super.dispose();
+  }
+  
+  void _onDataRefreshNotified() {
+    print('DEBUG: Data refresh notification received, refreshing home view');
+    refreshData();
+  }
+  
+  void _initializeStreams() {
+    final userId = _userId;
+    if (userId != null) {
+      print('DEBUG: Initializing streams for user: $userId');
+      _cachedTotalItemsStream = Stream.fromFuture(_getTotalItemsData(userId)).asBroadcastStream();
+      _cachedTotalValueStream = Stream.fromFuture(_getTotalValueData(userId)).asBroadcastStream();
+      // Load recent items independently
+      _loadRecentItems(userId);
+    }
+  }
+  
+  void _loadRecentItems(String userId) async {
+    try {
+      final recentItems = await _getRecentItemsData(userId);
+      print('DEBUG: StreamController adding ${recentItems.length} recent items');
+      _recentItemsController.add(recentItems);
+    } catch (e) {
+      print('DEBUG: StreamController error loading recent items: $e');
+      _recentItemsController.addError(e);
+    }
+  }
+  
+  void _refreshStreams() {
+    if (mounted) {
+      setState(() {
+        _cachedTotalItemsStream = null;
+        _cachedTotalValueStream = null;
+        // Clear shared cache when streams refresh
+        _sharedDataCache = null;
+        _cacheTimestamp = null;
+        // Increment refresh counter to force UI updates
+        _refreshCounter++;
+      });
+      _initializeStreams();
+    }
+  }
+
+  // Manual refresh method for immediate updates (call this when items are added)
+  void refreshData() {
+    _refreshStreams();
+  }
+  
+  Future<void> _testAndFixConnectivity() async {
+    _isConnectivityTested = true;
+    try {
+      print('DEBUG: Testing real device Firebase connectivity...');
+      
+      // Force enable network
+      await FirebaseFirestore.instance.enableNetwork();
+      
+      // Test with a simple read operation
+      await FirebaseFirestore.instance
+          .collection('test-connectivity')
+          .limit(1)
+          .get(const GetOptions(source: Source.server));
+          
+      print('DEBUG: Real device connectivity test PASSED');
+    } catch (e) {
+      print('DEBUG: Real device connectivity test FAILED: $e');
+      
+      // Try to clear settings and reconfigure
+      try {
+        await FirebaseFirestore.instance.clearPersistence();
+        await FirebaseFirestore.instance.enableNetwork();
+        print('DEBUG: Cleared persistence and re-enabled network');
+      } catch (clearError) {
+        print('DEBUG: Failed to clear persistence: $clearError');
+      }
+    }
+  }
+
+  // REST API fallback methods
+  
+  // Shared cache method that loads all data once for better performance
+  Future<Map<String, dynamic>> _getSharedDataCache(String userId) async {
+    // Return cached data if still valid
+    if (_sharedDataCache != null && 
+        _cacheTimestamp != null && 
+        DateTime.now().difference(_cacheTimestamp!) < _cacheExpiry) {
+      print('DEBUG: Using cached REST API data');
+      return _sharedDataCache!;
+    }
+    
+    print('DEBUG: Loading fresh data via REST API...');
+    
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+      
+      // Get the Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Load collections first
+      final collectionsUrl = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections';
+      final collectionsResponse = await http.get(
+        Uri.parse(collectionsUrl),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 5));
+      
+      if (collectionsResponse.statusCode != 200) {
+        throw Exception('Failed to load collections: ${collectionsResponse.statusCode}');
+      }
+      
+      final collectionsData = json.decode(collectionsResponse.body);
+      final List<Map<String, dynamic>> collections = [];
+      
+      if (collectionsData['documents'] != null) {
+        for (var doc in collectionsData['documents']) {
+          final docId = doc['name'].split('/').last;
+          collections.add({
+            'id': docId,
+            'name': doc['fields']['name']['stringValue'] ?? 'Unnamed Collection',
+          });
+        }
+      }
+      
+      // Load all items for all collections
+      final List<Map<String, dynamic>> allItems = [];
+      int totalItems = 0;
+      double totalValue = 0.0;
+      
+      for (var collection in collections) {
+        final itemsUrl = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections/${collection['id']}/items';
+        final itemsResponse = await http.get(
+          Uri.parse(itemsUrl),
+          headers: {
+            'Authorization': 'Bearer $idToken',
+            'Content-Type': 'application/json',
+          },
+        ).timeout(const Duration(seconds: 5));
+        
+        if (itemsResponse.statusCode == 200) {
+          final itemsData = json.decode(itemsResponse.body);
+          if (itemsData['documents'] != null) {
+            for (var doc in itemsData['documents']) {
+              final docId = doc['name'].split('/').last;
+              final fields = doc['fields'];
+              
+              // Handle different price field types from Firestore REST API
+              double price = 0.0;
+              if (fields['price'] != null) {
+                final priceField = fields['price'];
+                if (priceField['doubleValue'] != null) {
+                  // doubleValue might be a string or number from REST API
+                  final doubleVal = priceField['doubleValue'];
+                  if (doubleVal is String) {
+                    price = double.tryParse(doubleVal) ?? 0.0;
+                  } else {
+                    price = doubleVal.toDouble();
+                  }
+                } else if (priceField['integerValue'] != null) {
+                  // integerValue might be a string or number from REST API
+                  final intVal = priceField['integerValue'];
+                  if (intVal is String) {
+                    price = double.tryParse(intVal) ?? 0.0;
+                  } else {
+                    price = intVal.toDouble();
+                  }
+                } else if (priceField['stringValue'] != null) {
+                  price = double.tryParse(priceField['stringValue']) ?? 0.0;
+                }
+              }
+              
+              final item = {
+                'itemId': docId,
+                'collectionId': collection['id'],
+                'collectionName': collection['name'],
+                'title': fields['title']?['stringValue'] ?? 'Unnamed Item',
+                'price': price,
+                'createdAt': fields['createdAt']?['timestampValue'] ?? DateTime.now().toIso8601String(),
+                'image': fields['image']?['stringValue'],
+                'description': fields['description']?['stringValue'],
+              };
+              
+              allItems.add(item);
+              totalItems++;
+              totalValue += price;
+            }
+          }
+        }
+      }
+      
+      // Sort items by creation date for recent items
+      allItems.sort((a, b) {
+        final aTime = _parseCreatedAt(a['createdAt']).millisecondsSinceEpoch;
+        final bTime = _parseCreatedAt(b['createdAt']).millisecondsSinceEpoch;
+        return bTime.compareTo(aTime); // descending order
+      });
+      
+      // Cache the results
+      _sharedDataCache = {
+        'collections': collections,
+        'allItems': allItems,
+        'totalItems': totalItems,
+        'totalValue': totalValue,
+        'recentItems': allItems.take(5).toList(),
+      };
+      _cacheTimestamp = DateTime.now();
+      
+      // Mark that we're using REST API for the banner
+      setState(() {
+        _isUsingRestApi = true;
+      });
+      
+      print('DEBUG: Cached data - Collections: ${collections.length}, Items: $totalItems, Value: $totalValue');
+      return _sharedDataCache!;
+      
+    } catch (e) {
+      print('DEBUG: Failed to load shared data cache: $e');
+      rethrow;
+    }
+  }
   String? get _userId {
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
-    return authProvider.user?.uid;
+    final authProvider = Provider.of<app_auth.AuthProvider>(context, listen: false);
+    final user = authProvider.user;
+    if (user != null) {
+      print('DEBUG: Current user - ID: ${user.uid}, Email: ${user.email}');
+      print('DEBUG: Firebase project: ${Firebase.app().options.projectId}');
+    }
+    return user?.uid;
   }
 
   // Helper function to safely display images
@@ -75,95 +357,193 @@ class _HomeViewState extends State<HomeView> {
   // Stream for total items that updates in real-time
   Stream<int> _getTotalItemsStream() {
     final userId = _userId;
-    if (userId == null) return Stream.value(0);
+    if (userId == null) {
+      print('DEBUG: User ID is null');
+      return Stream.value(0);
+    }
     
-    return FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('collections')
-        .snapshots()
-        .asyncMap((collectionsSnapshot) async {
+    // Return cached stream if available
+    if (_cachedTotalItemsStream != null) {
+      return _cachedTotalItemsStream!;
+    }
+    
+    print('DEBUG: Starting total items stream for user: $userId');
+    
+    // Create and cache the stream
+    _cachedTotalItemsStream = Stream.fromFuture(_getTotalItemsData(userId)).asBroadcastStream();
+    return _cachedTotalItemsStream!;
+  }
+
+  Future<int> _getTotalItemsData(String userId) async {
+    try {
+      // Try Firestore SDK first with very short timeout
+      final collectionsSnapshot = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(userId)
+          .collection('collections')
+          .get(const GetOptions(source: Source.server))
+          .timeout(const Duration(milliseconds: 100));
+      
+      print('DEBUG: Collections snapshot received: ${collectionsSnapshot.docs.length} collections (from server)');
+      
+      if (collectionsSnapshot.docs.isEmpty) {
+        print('DEBUG: No collections found');
+        return 0;
+      }
+      
       int totalItems = 0;
       for (var collection in collectionsSnapshot.docs) {
-        final itemsSnap = await collection.reference.collection('items').get();
+        final itemsSnap = await collection.reference
+            .collection('items')
+            .get(const GetOptions(source: Source.server))
+            .timeout(const Duration(milliseconds: 100));
         totalItems += itemsSnap.size;
+        print('DEBUG: Collection ${collection.id} has ${itemsSnap.size} items');
       }
+      
+      print('DEBUG: Total items calculated: $totalItems');
       return totalItems;
-    });
+    } catch (error) {
+      print('DEBUG: Error in total items stream: $error');
+      
+      // Skip Firestore for future calls if we know it's unavailable
+      print('DEBUG: Firestore SDK failed, trying shared REST API cache...');
+      
+      // Mark that we're using REST API
+      setState(() {
+        _isUsingRestApi = true;
+      });
+      
+      // Use shared cache for better performance
+      try {
+        final sharedData = await _getSharedDataCache(userId);
+        final totalItems = sharedData['totalItems'] as int;
+        print('DEBUG: Shared cache total items: $totalItems');
+        return totalItems;
+      } catch (restError) {
+        print('DEBUG: Shared cache also failed: $restError');
+        return 0;
+      }
+    }
   }
 
   // Stream for total value that updates in real-time
   Stream<double> _getTotalValueStream() {
     final userId = _userId;
-    if (userId == null) return Stream.value(0.0);
+    if (userId == null) {
+      print('DEBUG: User ID is null for total value');
+      return Stream.value(0.0);
+    }
     
-    return FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('collections')
-        .snapshots()
-        .asyncMap((collectionsSnapshot) async {
+    // Return cached stream if available
+    if (_cachedTotalValueStream != null) {
+      return _cachedTotalValueStream!;
+    }
+    
+    print('DEBUG: Starting total value stream for user: $userId');
+    
+    // Create and cache the stream
+    _cachedTotalValueStream = Stream.fromFuture(_getTotalValueData(userId)).asBroadcastStream();
+    return _cachedTotalValueStream!;
+  }
+
+  Future<double> _getTotalValueData(String userId) async {
+    try {
+      // Try Firestore SDK first with very short timeout
+      final collectionsSnapshot = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(userId)
+          .collection('collections')
+          .get(const GetOptions(source: Source.server))
+          .timeout(const Duration(milliseconds: 100));
+      
+      print('DEBUG: Total value - Collections snapshot received: ${collectionsSnapshot.docs.length} collections (from server)');
+      
+      if (collectionsSnapshot.docs.isEmpty) {
+        print('DEBUG: No collections found for total value');
+        return 0.0;
+      }
+      
       double totalValue = 0.0;
       for (var collection in collectionsSnapshot.docs) {
-        final itemsSnap = await collection.reference.collection('items').get();
+        final itemsSnap = await collection.reference
+            .collection('items')
+            .get(const GetOptions(source: Source.server))
+            .timeout(const Duration(milliseconds: 100));
+        double collectionValue = 0.0;
         for (var item in itemsSnap.docs) {
-          totalValue += (item['price'] ?? 0).toDouble();
+          collectionValue += (item['price'] ?? 0).toDouble();
         }
+        totalValue += collectionValue;
+        print('DEBUG: Collection ${collection.id} total value contribution: $collectionValue');
       }
+      
+      print('DEBUG: Total value calculated: $totalValue');
       return totalValue;
-    });
+    } catch (error) {
+      print('DEBUG: Error in total value stream: $error');
+      
+      // Skip Firestore for future calls if we know it's unavailable
+      print('DEBUG: Firestore SDK failed for value, trying shared REST API cache...');
+      
+      // Mark that we're using REST API
+      setState(() {
+        _isUsingRestApi = true;
+      });
+      
+      // Fallback to REST API if server fails
+      try {
+        final sharedData = await _getSharedDataCache(userId);
+        final totalValue = sharedData['totalValue'] as double;
+        print('DEBUG: Shared cache total value: $totalValue');
+        return totalValue;
+      } catch (restError) {
+        print('DEBUG: Shared cache also failed for value: $restError');
+        return 0.0;
+      }
+    }
   }
 
   // Stream for recent items that updates automatically
   Stream<List<Map<String, dynamic>>> _getRecentUserItemsStream() {
     final userId = _userId;
-    if (userId == null) return Stream.value([]);
+    if (userId == null) {
+      print('DEBUG: Recent items stream - userId is null');
+      return Stream.value([]);
+    }
     
-    return Stream.periodic(const Duration(seconds: 3)).asyncMap((_) async {
-      try {
-        final collectionsSnapshot = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(userId)
-            .collection('collections')
-            .get();
+    // Return the controller stream
+    print('DEBUG: Recent items stream - returning controller stream for user: $userId');
+    return _recentItemsController.stream;
+  }
 
-        List<Map<String, dynamic>> allItems = [];
-
-        for (var collectionDoc in collectionsSnapshot.docs) {
-          final itemsSnapshot = await collectionDoc.reference
-              .collection('items')
-              .orderBy('createdAt', descending: true)
-              .get();
-          
-          for (var itemDoc in itemsSnapshot.docs) {
-            final itemData = itemDoc.data();
-            itemData['itemId'] = itemDoc.id;
-            itemData['collectionId'] = collectionDoc.id;
-            itemData['collectionName'] = collectionDoc['name'];
-            allItems.add(itemData);
-          }
-        }
-
-        // Sort by createdAt and limit to 5 most recent
-        allItems.sort((a, b) {
-          final aTime = (a['createdAt'] as Timestamp).millisecondsSinceEpoch;
-          final bTime = (b['createdAt'] as Timestamp).millisecondsSinceEpoch;
-          return bTime.compareTo(aTime); // descending order
-        });
-
-        return allItems.take(5).toList();
-      } catch (e) {
-        // Return empty list if there's an error (like connectivity issues)
-        return <Map<String, dynamic>>[];
-      }
-    });
+  Future<List<Map<String, dynamic>>> _getRecentItemsData(String userId) async {
+    try {
+      // Use REST API as primary method
+      print('DEBUG: Loading recent items via REST API (primary method)');
+      final sharedData = await _getSharedDataCache(userId);
+      final recentItems = sharedData['recentItems'] as List<Map<String, dynamic>>;
+      
+      print('DEBUG: Recent items via REST API: ${recentItems.length}');
+      return recentItems;
+    } catch (e) {
+      print('ERROR: REST API failed for recent items: $e');
+      // Return empty list if REST API fails
+      return <Map<String, dynamic>>[];
+    }
   }
 
   // Function to show all items sorted by date (most recent first)
   void _showAllItemsByDate() {
+    print('DEBUG: _showAllItemsByDate called');
     final localizationProvider = Provider.of<LocalizationProvider>(context, listen: false);
     final userId = _userId;
-    if (userId == null) return;
+    if (userId == null) {
+      print('DEBUG: userId is null, cannot show items');
+      return;
+    }
+
+    print('DEBUG: Showing dialog for all items by date, userId: $userId');
 
     showDialog(
       context: context,
@@ -174,9 +554,21 @@ class _HomeViewState extends State<HomeView> {
           child: FutureBuilder<List<Map<String, dynamic>>>(
             future: _getAllItemsByDate(userId),
             builder: (context, snapshot) {
-              if (!snapshot.hasData) return const CircularProgressIndicator();
+              print('DEBUG: FutureBuilder for date - connectionState: ${snapshot.connectionState}, hasData: ${snapshot.hasData}, hasError: ${snapshot.hasError}');
+              if (snapshot.hasError) {
+                print('DEBUG: FutureBuilder error: ${snapshot.error}');
+                return Text('Error: ${snapshot.error}');
+              }
+              if (!snapshot.hasData) {
+                print('DEBUG: FutureBuilder - no data yet, showing loading');
+                return const CircularProgressIndicator();
+              }
               final items = snapshot.data!;
-              if (items.isEmpty) return Text(localizationProvider.getText('no_items'));
+              print('DEBUG: FutureBuilder - got ${items.length} items');
+              if (items.isEmpty) {
+                print('DEBUG: FutureBuilder - items list is empty');
+                return Text(localizationProvider.getText('no_items'));
+              }
 
               return ListView.builder(
                 shrinkWrap: true,
@@ -194,7 +586,7 @@ class _HomeViewState extends State<HomeView> {
                       ],
                     ),
                     trailing: Text(
-                      'Added: ${_formatDate((item['createdAt'] as Timestamp).toDate())}',
+                      'Added: ${_formatDate(_parseCreatedAt(item['createdAt']))}',
                       style: const TextStyle(fontSize: 12),
                     ),
                     isThreeLine: true,
@@ -216,9 +608,15 @@ class _HomeViewState extends State<HomeView> {
 
   // Function to show all items sorted by price (highest to lowest)
   void _showAllItemsByPrice() {
+    print('DEBUG: _showAllItemsByPrice called');
     final localizationProvider = Provider.of<LocalizationProvider>(context, listen: false);
     final userId = _userId;
-    if (userId == null) return;
+    if (userId == null) {
+      print('DEBUG: userId is null, cannot show items');
+      return;
+    }
+
+    print('DEBUG: Showing dialog for all items by price, userId: $userId');
 
     showDialog(
       context: context,
@@ -229,9 +627,21 @@ class _HomeViewState extends State<HomeView> {
           child: FutureBuilder<List<Map<String, dynamic>>>(
             future: _getAllItemsByPrice(userId),
             builder: (context, snapshot) {
-              if (!snapshot.hasData) return const CircularProgressIndicator();
+              print('DEBUG: FutureBuilder for price - connectionState: ${snapshot.connectionState}, hasData: ${snapshot.hasData}, hasError: ${snapshot.hasError}');
+              if (snapshot.hasError) {
+                print('DEBUG: FutureBuilder price error: ${snapshot.error}');
+                return Text('Error: ${snapshot.error}');
+              }
+              if (!snapshot.hasData) {
+                print('DEBUG: FutureBuilder price - no data yet, showing loading');
+                return const CircularProgressIndicator();
+              }
               final items = snapshot.data!;
-              if (items.isEmpty) return Text(localizationProvider.getText('no_items'));
+              print('DEBUG: FutureBuilder price - got ${items.length} items');
+              if (items.isEmpty) {
+                print('DEBUG: FutureBuilder price - items list is empty');
+                return Text(localizationProvider.getText('no_items'));
+              }
 
               return ListView.builder(
                 shrinkWrap: true,
@@ -245,7 +655,7 @@ class _HomeViewState extends State<HomeView> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('Collection: ${item['collectionName']}'),
-                        Text('Added: ${_formatDate((item['createdAt'] as Timestamp).toDate())}'),
+                        Text('Added: ${_formatDate(_parseCreatedAt(item['createdAt']))}'),
                       ],
                     ),
                     trailing: Text(
@@ -271,64 +681,78 @@ class _HomeViewState extends State<HomeView> {
 
   // Helper function to get all items sorted by date
   Future<List<Map<String, dynamic>>> _getAllItemsByDate(String userId) async {
-    final collectionsSnapshot = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('collections')
-        .get();
-
-    List<Map<String, dynamic>> allItems = [];
-
-    for (var collectionDoc in collectionsSnapshot.docs) {
-      final itemsSnapshot = await collectionDoc.reference.collection('items').get();
-      for (var itemDoc in itemsSnapshot.docs) {
-        final itemData = itemDoc.data();
-        itemData['itemId'] = itemDoc.id;
-        itemData['collectionId'] = collectionDoc.id;
-        itemData['collectionName'] = collectionDoc['name'];
-        allItems.add(itemData);
-      }
+    print('DEBUG: _getAllItemsByDate called - using REST API as primary method');
+    try {
+      // Use REST API as primary method
+      return await _getAllItemsViaRestApi(userId, sortByDate: true);
+    } catch (e) {
+      print('ERROR: REST API failed for all items by date: $e');
+      return <Map<String, dynamic>>[];
     }
-
-    // Sort by date (most recent first)
-    allItems.sort((a, b) {
-      final aTime = (a['createdAt'] as Timestamp).millisecondsSinceEpoch;
-      final bTime = (b['createdAt'] as Timestamp).millisecondsSinceEpoch;
-      return bTime.compareTo(aTime);
-    });
-
-    return allItems;
   }
 
   // Helper function to get all items sorted by price
   Future<List<Map<String, dynamic>>> _getAllItemsByPrice(String userId) async {
-    final collectionsSnapshot = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .collection('collections')
-        .get();
-
-    List<Map<String, dynamic>> allItems = [];
-
-    for (var collectionDoc in collectionsSnapshot.docs) {
-      final itemsSnapshot = await collectionDoc.reference.collection('items').get();
-      for (var itemDoc in itemsSnapshot.docs) {
-        final itemData = itemDoc.data();
-        itemData['itemId'] = itemDoc.id;
-        itemData['collectionId'] = collectionDoc.id;
-        itemData['collectionName'] = collectionDoc['name'];
-        allItems.add(itemData);
-      }
+    print('DEBUG: _getAllItemsByPrice called - using REST API as primary method');
+    try {
+      // Use REST API as primary method
+      return await _getAllItemsViaRestApi(userId, sortByDate: false);
+    } catch (e) {
+      print('ERROR: REST API failed for all items by price: $e');
+      return <Map<String, dynamic>>[];
     }
+  }
 
-    // Sort by price (highest to lowest)
-    allItems.sort((a, b) {
-      final aPrice = (a['price'] ?? 0).toDouble();
-      final bPrice = (b['price'] ?? 0).toDouble();
-      return bPrice.compareTo(aPrice);
-    });
-
-    return allItems;
+  // Helper function to get all items via REST API with sorting
+  Future<List<Map<String, dynamic>>> _getAllItemsViaRestApi(String userId, {required bool sortByDate}) async {
+    try {
+      print('DEBUG: _getAllItemsViaRestApi called, sortByDate: $sortByDate');
+      
+      // Use existing shared cache data if available
+      final cacheData = await _getSharedDataCache(userId);
+      print('DEBUG: Retrieved cache data: ${cacheData.keys}');
+      
+      final cachedItems = cacheData['allItems'] as List<Map<String, dynamic>>? ?? [];
+      print('DEBUG: Cached items count: ${cachedItems.length}');
+      
+      if (cachedItems.isEmpty) {
+        print('DEBUG: No cached items found');
+        return [];
+      }
+      
+      // Sort the cached items based on the requested sort order
+      final sortedItems = List<Map<String, dynamic>>.from(cachedItems);
+      if (sortByDate) {
+        // Sort by date (most recent first)
+        sortedItems.sort((a, b) {
+          final aTime = _parseCreatedAt(a['createdAt']).millisecondsSinceEpoch;
+          final bTime = _parseCreatedAt(b['createdAt']).millisecondsSinceEpoch;
+          return bTime.compareTo(aTime);
+        });
+        print('DEBUG: Sorted ${sortedItems.length} items by date');
+      } else {
+        // Sort by price (highest to lowest)
+        sortedItems.sort((a, b) {
+          final aPrice = (a['price'] ?? 0).toDouble();
+          final bPrice = (b['price'] ?? 0).toDouble();
+          return bPrice.compareTo(aPrice);
+        });
+        print('DEBUG: Sorted ${sortedItems.length} items by price');
+      }
+      
+      print('DEBUG: Returning ${sortedItems.length} items from shared cache, sorted by ${sortByDate ? 'date' : 'price'}');
+      
+      // Debug: print first few items
+      for (int i = 0; i < sortedItems.length && i < 3; i++) {
+        final item = sortedItems[i];
+        print('DEBUG: Item $i - title: ${item['title']}, price: ${item['price']}, collection: ${item['collectionName']}');
+      }
+      
+      return sortedItems;
+    } catch (e) {
+      print('DEBUG: Error in _getAllItemsViaRestApi: $e');
+      return [];
+    }
   }
 
   @override
@@ -341,6 +765,33 @@ class _HomeViewState extends State<HomeView> {
         padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
+            // REST API indicator banner
+            if (_isUsingRestApi)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                margin: const EdgeInsets.only(bottom: 16),
+                decoration: BoxDecoration(
+                  color: Colors.green.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.green.shade300),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.check_circle, color: Colors.green.shade700, size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Data loaded via REST API (bypassing Google Play Services)',
+                        style: TextStyle(
+                          color: Colors.green.shade700,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             // Top cards row
             Row(
               children: [
@@ -526,8 +977,11 @@ class _HomeViewState extends State<HomeView> {
             Expanded(
               child: _userId != null
                   ? StreamBuilder<List<Map<String, dynamic>>>(
+                      key: ValueKey('recent_items_${_userId}_$_refreshCounter'),
                       stream: _getRecentUserItemsStream(),
                       builder: (context, snapshot) {
+                        print('DEBUG: Recent items StreamBuilder - connectionState: ${snapshot.connectionState}, hasData: ${snapshot.hasData}, dataLength: ${snapshot.data?.length}');
+                        
                         if (snapshot.connectionState == ConnectionState.waiting) {
                           return const Card(
                             child: Padding(
@@ -613,7 +1067,7 @@ class _HomeViewState extends State<HomeView> {
                                           children: [
                                             Text("Collection: ${data['collectionName']}"),
                                             Text(
-                                              "Added ${_formatDate((data['createdAt'] as Timestamp).toDate())}",
+                                              "Added ${_formatDate(_parseCreatedAt(data['createdAt']))}",
                                               style: TextStyle(
                                                 fontSize: 12,
                                                 color: Colors.grey[600],
@@ -682,6 +1136,23 @@ class _HomeViewState extends State<HomeView> {
       return "${difference.inDays}d ago";
     } else {
       return "${date.day}/${date.month}/${date.year}";
+    }
+  }
+
+  // Helper to parse createdAt field (can be Timestamp or String from REST API)
+  DateTime _parseCreatedAt(dynamic createdAt) {
+    if (createdAt is Timestamp) {
+      return createdAt.toDate();
+    } else if (createdAt is String) {
+      try {
+        return DateTime.parse(createdAt);
+      } catch (e) {
+        print('DEBUG: Failed to parse timestamp string: $createdAt');
+        return DateTime.now();
+      }
+    } else {
+      print('DEBUG: Unknown createdAt type: ${createdAt.runtimeType}');
+      return DateTime.now();
     }
   }
 }

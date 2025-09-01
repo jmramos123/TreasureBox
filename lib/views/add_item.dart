@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
-import '../providers/auth_provider.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import '../providers/auth_provider.dart' as app_auth;
 import '../providers/localization_provider.dart';
+import '../providers/data_refresh_provider.dart';
+import 'barcode_scanner_view.dart';
 
 class AddItemView extends StatefulWidget {
   const AddItemView({super.key});
@@ -31,12 +35,21 @@ class _AddItemViewState extends State<AddItemView> {
   String? _selectedCollectionId;
   String? _selectedCollectionName;
   bool _isLoading = false;
-
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  
+  // REST API state management for collections
+  List<Map<String, dynamic>> _collections = [];
+  bool _collectionsLoading = true;
+  String? _collectionsError;
 
   String? get _userId {
-    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final authProvider = Provider.of<app_auth.AuthProvider>(context, listen: false);
     return authProvider.user?.uid;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCollections();
   }
 
   @override
@@ -89,6 +102,50 @@ class _AddItemViewState extends State<AddItemView> {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              
+              const SizedBox(height: 24),
+
+              // Barcode scanner card
+              Card(
+                elevation: 2,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Quick Fill',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Scan a barcode to automatically fill product information',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurface.withOpacity(0.7),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton.icon(
+                          onPressed: _scanBarcode,
+                          icon: const Icon(Icons.qr_code_scanner),
+                          label: const Text('Scan Barcode'),
+                          style: ElevatedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
                         ),
                       ),
                     ],
@@ -158,7 +215,7 @@ class _AddItemViewState extends State<AddItemView> {
                       Row(
                         children: [
                           Expanded(
-                            flex: 3,
+                            flex: 2,
                             child: TextFormField(
                               controller: _priceController,
                               decoration: InputDecoration(
@@ -175,7 +232,7 @@ class _AddItemViewState extends State<AddItemView> {
                           ),
                           const SizedBox(width: 12),
                           Expanded(
-                            flex: 3,
+                            flex: 4,
                             child: DropdownButtonFormField<String>(
                               value: _selectedCondition,
                               decoration: InputDecoration(
@@ -186,14 +243,15 @@ class _AddItemViewState extends State<AddItemView> {
                                 ),
                                 filled: true,
                                 fillColor: theme.colorScheme.surface,
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                isDense: true,
                               ),
                               items: _conditions.map((condition) {
                                 return DropdownMenuItem(
                                   value: condition,
                                   child: Text(
                                     condition,
-                                    style: const TextStyle(fontSize: 14),
+                                    style: const TextStyle(fontSize: 13),
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 );
@@ -239,122 +297,7 @@ class _AddItemViewState extends State<AddItemView> {
                       ),
                       const SizedBox(height: 12),
                       
-                      StreamBuilder<QuerySnapshot>(
-                        stream: _userId != null
-                            ? _firestore
-                                .collection('users')
-                                .doc(_userId!)
-                                .collection('collections')
-                                .orderBy('name')
-                                .snapshots()
-                            : const Stream.empty(),
-                        builder: (context, snapshot) {
-                          if (_userId == null) {
-                            return Card(
-                              color: theme.colorScheme.errorContainer,
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      Icons.warning,
-                                      color: theme.colorScheme.onErrorContainer,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      localizationProvider.getText('please_sign_in'),
-                                      style: TextStyle(
-                                        color: theme.colorScheme.onErrorContainer,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          }
-                          
-                          if (snapshot.connectionState == ConnectionState.waiting) {
-                            return const Center(child: CircularProgressIndicator());
-                          }
-                          
-                          if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-                            return Card(
-                              color: theme.colorScheme.secondaryContainer,
-                              child: Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Column(
-                                  children: [
-                                    Icon(
-                                      Icons.folder_off,
-                                      size: 48,
-                                      color: theme.colorScheme.onSecondaryContainer,
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      localizationProvider.getText('no_collections_found'),
-                                      style: TextStyle(
-                                        color: theme.colorScheme.onSecondaryContainer,
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      'Create a collection first to add items',
-                                      style: TextStyle(
-                                        color: theme.colorScheme.onSecondaryContainer.withOpacity(0.7),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          }
-
-                          final collections = snapshot.data!.docs;
-
-                          return DropdownButtonFormField<String>(
-                            value: _selectedCollectionId,
-                            decoration: InputDecoration(
-                              labelText: localizationProvider.getText('select_collection'),
-                              prefixIcon: const Icon(Icons.folder),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              filled: true,
-                              fillColor: theme.colorScheme.surface,
-                            ),
-                            items: collections
-                                .map((doc) => DropdownMenuItem<String>(
-                                      value: doc.id,
-                                      child: Row(
-                                        children: [
-                                          Icon(
-                                            Icons.folder,
-                                            size: 20,
-                                            color: theme.colorScheme.primary,
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(doc['name'] ?? localizationProvider.getText('unnamed')),
-                                        ],
-                                      ),
-                                    ))
-                                .toList(),
-                            onChanged: (value) {
-                              setState(() {
-                                _selectedCollectionId = value;
-                                final selectedDoc = collections.firstWhere((doc) => doc.id == value);
-                                _selectedCollectionName = selectedDoc['name'];
-                              });
-                            },
-                            validator: (value) {
-                              if (value == null) {
-                                return localizationProvider.getText('please_select_collection');
-                              }
-                              return null;
-                            },
-                          );
-                        },
-                      ),
+                      _buildCollectionSelector(localizationProvider, theme),
                     ],
                   ),
                 ),
@@ -363,54 +306,29 @@ class _AddItemViewState extends State<AddItemView> {
               const SizedBox(height: 24),
               
               // Action buttons
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () {
-                        // TODO: Implement barcode scanning
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                            content: Text('Barcode scanning coming soon!'),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.qr_code_scanner),
-                      label: const Text('Scan Barcode'),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: _isLoading ? null : _addItem,
+                  icon: _isLoading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add),
+                  label: Text(
+                    _isLoading 
+                        ? 'Adding...' 
+                        : localizationProvider.getText('add_item'),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    flex: 2,
-                    child: ElevatedButton.icon(
-                      onPressed: _isLoading ? null : _addItem,
-                      icon: _isLoading
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.add),
-                      label: Text(
-                        _isLoading 
-                            ? 'Adding...' 
-                            : localizationProvider.getText('add_item'),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
               
               const SizedBox(height: 24),
@@ -419,6 +337,46 @@ class _AddItemViewState extends State<AddItemView> {
         ),
       ),
     );
+  }
+
+  Future<void> _scanBarcode() async {
+    try {
+      // Navigate to barcode scanner view
+      final Map<String, dynamic>? productInfo = await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => const BarcodeScannerView(),
+        ),
+      );
+
+      if (productInfo != null) {
+        // Auto-fill form with scanned product information
+        setState(() {
+          _titleController.text = productInfo['name'] ?? '';
+          _descriptionController.text = productInfo['description'] ?? '';
+          _imageUrlController.text = productInfo['imageUrl'] ?? '';
+          if (productInfo['price'] != null && productInfo['price'] > 0) {
+            _priceController.text = productInfo['price'].toStringAsFixed(2);
+          }
+        });
+
+        // Show success message
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Product information loaded: ${productInfo['name'] ?? 'Unknown'}'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      print('ERROR: Barcode scanning failed: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to scan barcode: ${e.toString()}'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
   }
 
   Future<void> _addItem() async {
@@ -441,52 +399,13 @@ class _AddItemViewState extends State<AddItemView> {
     });
 
     try {
-      await _firestore
-          .collection('users')
-          .doc(userId)
-          .collection('collections')
-          .doc(_selectedCollectionId!)
-          .collection('items')
-          .add({
-        'title': _titleController.text,
-        'description': _descriptionController.text,
-        'price': double.tryParse(_priceController.text) ?? 0.0,
-        'imageUrl': _imageUrlController.text.trim().isEmpty ? null : _imageUrlController.text.trim(),
-        'condition': _selectedCondition,
-        'collectionName': _selectedCollectionName,
-        'userId': userId,
-        'createdAt': Timestamp.now(),
-      });
-
-      // Clear the form
-      _titleController.clear();
-      _descriptionController.clear();
-      _priceController.clear();
-      _imageUrlController.clear();
-      setState(() {
-        _selectedCollectionId = null;
-        _selectedCollectionName = null;
-        _selectedCondition = 'Mint';
-        _isLoading = false;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Row(
-            children: [
-              const Icon(Icons.check_circle, color: Colors.white),
-              const SizedBox(width: 8),
-              Text(localizationProvider.getText('item_added_successfully')),
-            ],
-          ),
-          backgroundColor: Colors.green,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      );
-    } catch (e) {
+      // Use REST API as primary method
+      print('DEBUG: Adding item via REST API (primary method)');
+      await _addItemViaRestApi(userId);
+      print('DEBUG: Item added successfully via REST API');
+      
+    } catch (restError) {
+      print('ERROR: REST API failed: $restError');
       setState(() {
         _isLoading = false;
       });
@@ -497,7 +416,9 @@ class _AddItemViewState extends State<AddItemView> {
             children: [
               const Icon(Icons.error, color: Colors.white),
               const SizedBox(width: 8),
-              Text('${localizationProvider.getText('error_adding_item')}: $e'),
+              Expanded(
+                child: Text('${localizationProvider.getText('error_adding_item')}: $restError'),
+              ),
             ],
           ),
           backgroundColor: Colors.red,
@@ -507,9 +428,323 @@ class _AddItemViewState extends State<AddItemView> {
           ),
         ),
       );
+      return;
+    }
+
+    // Clear the form and show success message
+    _clearFormAndShowSuccess(localizationProvider);
+  }
+
+  // Collections loading methods
+  Future<void> _loadCollections() async {
+    final userId = _userId;
+    if (userId == null) {
+      setState(() {
+        _collectionsLoading = false;
+        _collectionsError = 'User not authenticated';
+      });
+      return;
+    }
+
+    try {
+      setState(() {
+        _collectionsLoading = true;
+        _collectionsError = null;
+      });
+
+      final collections = await _getCollectionsViaRestApi(userId);
+      setState(() {
+        _collections = collections;
+        _collectionsLoading = false;
+      });
+    } catch (e) {
+      setState(() {
+        _collectionsError = e.toString();
+        _collectionsLoading = false;
+      });
     }
   }
 
+  Future<List<Map<String, dynamic>>> _getCollectionsViaRestApi(String userId) async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Load collections from REST API
+      final collectionsUrl = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections';
+      final collectionsResponse = await http.get(
+        Uri.parse(collectionsUrl),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 5));
+      
+      if (collectionsResponse.statusCode != 200) {
+        throw Exception('Failed to load collections: ${collectionsResponse.statusCode}');
+      }
+      
+      final collectionsData = json.decode(collectionsResponse.body);
+      final List<Map<String, dynamic>> collections = [];
+      
+      if (collectionsData['documents'] != null) {
+        for (var doc in collectionsData['documents']) {
+          final docId = doc['name'].split('/').last;
+          collections.add({
+            'id': docId,
+            'name': doc['fields']['name']['stringValue'] ?? 'Unnamed Collection',
+          });
+        }
+      }
+      
+      // Sort by name
+      collections.sort((a, b) => (a['name'] as String).compareTo(b['name'] as String));
+      
+      print('DEBUG: Collections loaded for add item via REST API: ${collections.length}');
+      return collections;
+    } catch (e) {
+      print('ERROR: Failed to load collections via REST API: $e');
+      throw e;
+    }
+  }
+
+  Widget _buildCollectionSelector(LocalizationProvider localizationProvider, ThemeData theme) {
+    if (_userId == null) {
+      return Card(
+        color: theme.colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Icon(
+                Icons.warning,
+                color: theme.colorScheme.onErrorContainer,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                localizationProvider.getText('please_sign_in'),
+                style: TextStyle(
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_collectionsLoading) {
+      return const Card(
+        child: Padding(
+          padding: EdgeInsets.all(16),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              SizedBox(width: 12),
+              Text('Loading collections...'),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_collectionsError != null) {
+      return Card(
+        color: theme.colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    Icons.error,
+                    color: theme.colorScheme.onErrorContainer,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Error loading collections: $_collectionsError',
+                      style: TextStyle(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              ElevatedButton(
+                onPressed: _loadCollections,
+                child: Text(localizationProvider.getText('retry')),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_collections.isEmpty) {
+      return Card(
+        color: theme.colorScheme.surfaceVariant,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Icon(
+                Icons.info,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                localizationProvider.getText('no_collections_yet'),
+                style: TextStyle(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.folder_outlined, color: theme.colorScheme.primary),
+                const SizedBox(width: 8),
+                Text(
+                  localizationProvider.getText('select_collection'),
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              value: _selectedCollectionId,
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                hintText: localizationProvider.getText('choose_collection'),
+              ),
+              items: _collections.map((collection) {
+                return DropdownMenuItem<String>(
+                  value: collection['id'],
+                  child: Text(collection['name']),
+                );
+              }).toList(),
+              onChanged: (value) {
+                setState(() {
+                  _selectedCollectionId = value;
+                  _selectedCollectionName = _collections
+                      .firstWhere((collection) => collection['id'] == value)['name'];
+                });
+              },
+              validator: (value) {
+                if (value == null || value.isEmpty) {
+                  return localizationProvider.getText('please_select_collection');
+                }
+                return null;
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addItemViaRestApi(String userId) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      throw Exception('User not authenticated');
+    }
+
+    // Get Firebase ID token for authentication
+    final idToken = await user.getIdToken();
+    
+    // Create the item data
+    final itemData = {
+      'fields': {
+        'title': {'stringValue': _titleController.text},
+        'description': {'stringValue': _descriptionController.text},
+        'price': {'doubleValue': double.tryParse(_priceController.text) ?? 0.0},
+        'condition': {'stringValue': _selectedCondition},
+        'collectionName': {'stringValue': _selectedCollectionName ?? ''},
+        'userId': {'stringValue': userId},
+        'createdAt': {'timestampValue': DateTime.now().toUtc().toIso8601String()},
+      }
+    };
+
+    // Add imageUrl only if it's not empty
+    if (_imageUrlController.text.trim().isNotEmpty) {
+      (itemData['fields'] as Map<String, dynamic>)['imageUrl'] = {'stringValue': _imageUrlController.text.trim()};
+    }
+
+    // Make REST API call to add the item
+    final url = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId/collections/$_selectedCollectionId/items';
+    
+    final response = await http.post(
+      Uri.parse(url),
+      headers: {
+        'Authorization': 'Bearer $idToken',
+        'Content-Type': 'application/json',
+      },
+      body: json.encode(itemData),
+    ).timeout(const Duration(seconds: 5));
+
+    if (response.statusCode != 200) {
+      throw Exception('Failed to add item via REST API: ${response.statusCode} - ${response.body}');
+    }
+  }
+
+  void _clearFormAndShowSuccess(LocalizationProvider localizationProvider) {
+    // Clear the form
+    _titleController.clear();
+    _descriptionController.clear();
+    _priceController.clear();
+    _imageUrlController.clear();
+    setState(() {
+      _selectedCollectionId = null;
+      _selectedCollectionName = null;
+      _selectedCondition = 'Mint';
+      _isLoading = false;
+    });
+
+    // Notify other views that data has changed
+    final dataRefreshNotifier = Provider.of<DataRefreshNotifier>(context, listen: false);
+    dataRefreshNotifier.notifyDataChanged();
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const Icon(Icons.check_circle, color: Colors.white),
+            const SizedBox(width: 8),
+            Text(localizationProvider.getText('item_added_successfully')),
+          ],
+        ),
+        backgroundColor: Colors.green,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+      ),
+    );
+  }
   @override
   void dispose() {
     _titleController.dispose();

@@ -1,12 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:http/http.dart' as http;
+import 'dart:convert';
 
 class AuthProvider extends ChangeNotifier {
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
   final GoogleSignIn _googleSignIn = GoogleSignIn();
   
   User? _user;
@@ -22,6 +22,9 @@ class AuthProvider extends ChangeNotifier {
       _user = user;
       notifyListeners();
     });
+    
+    // Initialize with current user if already signed in
+    _user = _auth.currentUser;
   }
 
   Future<bool> signInWithEmailAndPassword(String email, String password) async {
@@ -35,6 +38,17 @@ class AuthProvider extends ChangeNotifier {
       );
       
       _user = result.user;
+      
+      // Update last login in background (non-blocking)
+      if (_user != null) {
+        _createUserDocumentViaRestApi(_user!.uid, {
+          'email': email,
+          'lastLogin': DateTime.now().toUtc().toIso8601String(),
+        }).catchError((error) {
+          print('DEBUG: Background last login update failed: $error');
+        });
+      }
+      
       _isLoading = false;
       notifyListeners();
       return true;
@@ -61,15 +75,18 @@ class AuthProvider extends ChangeNotifier {
       // Update display name
       await _user?.updateDisplayName(displayName);
       
-      // Create user document in Firestore
+      // Create user document via REST API (non-blocking for registration)
       if (_user != null) {
-        await _firestore.collection('users').doc(_user!.uid).set({
+        // Don't await during registration - let this run in background to improve UX
+        _createUserDocumentViaRestApi(_user!.uid, {
           'email': email,
           'displayName': displayName,
-          'createdAt': Timestamp.now(),
+          'createdAt': DateTime.now().toUtc().toIso8601String(),
           'preferences': {
             'theme': 'system',
           }
+        }).catchError((error) {
+          print('DEBUG: Background user document creation failed: $error');
         });
       }
 
@@ -121,17 +138,20 @@ class AuthProvider extends ChangeNotifier {
         _user = result.user;
       }
 
-      // Create or update user document in Firestore
+      // Create or update user document via REST API (non-blocking)
       if (_user != null) {
-        await _firestore.collection('users').doc(_user!.uid).set({
+        // Don't await - let this run in background to improve login speed
+        _createUserDocumentViaRestApi(_user!.uid, {
           'email': _user!.email,
           'displayName': _user!.displayName,
           'photoUrl': _user!.photoURL,
-          'lastLogin': Timestamp.now(),
+          'lastLogin': DateTime.now().toUtc().toIso8601String(),
           'preferences': {
             'theme': 'dark',
           }
-        }, SetOptions(merge: true)); // merge: true to not overwrite existing data
+        }).catchError((error) {
+          print('DEBUG: Background user document update failed: $error');
+        });
       }
 
       _isLoading = false;
@@ -154,5 +174,68 @@ class AuthProvider extends ChangeNotifier {
 
   Future<void> resetPassword(String email) async {
     await _auth.sendPasswordResetEmail(email: email);
+  }
+
+  // Quick method to check if user is already authenticated without waiting for REST API
+  bool isQuickAuthAvailable() {
+    return _auth.currentUser != null;
+  }
+
+  // REST API method for creating user documents
+  Future<void> _createUserDocumentViaRestApi(String userId, Map<String, dynamic> userData) async {
+    try {
+      final user = _auth.currentUser;
+      if (user == null) {
+        throw Exception('User not authenticated');
+      }
+
+      // Get Firebase ID token for authentication
+      final idToken = await user.getIdToken();
+      
+      // Create user document data with proper field types
+      final Map<String, dynamic> fieldsData = {};
+      userData.forEach((key, value) {
+        if (value == null) {
+          fieldsData[key] = {'nullValue': null};
+        } else if (value is Map<String, dynamic>) {
+          // Handle nested objects like preferences
+          final Map<String, dynamic> mapFields = {};
+          value.forEach((subKey, subValue) {
+            if (subValue != null) {
+              mapFields[subKey] = {'stringValue': subValue.toString()};
+            } else {
+              mapFields[subKey] = {'nullValue': null};
+            }
+          });
+          fieldsData[key] = {'mapValue': {'fields': mapFields}};
+        } else {
+          fieldsData[key] = {'stringValue': value.toString()};
+        }
+      });
+      
+      final requestData = {
+        'fields': fieldsData,
+      };
+      
+      // Create/update user document via REST API
+      final url = 'https://firestore.googleapis.com/v1/projects/treasurebox-ead7d/databases/(default)/documents/users/$userId';
+      final response = await http.patch(
+        Uri.parse(url),
+        headers: {
+          'Authorization': 'Bearer $idToken',
+          'Content-Type': 'application/json',
+        },
+        body: json.encode(requestData),
+      ).timeout(const Duration(seconds: 15)); // Increased timeout for better reliability
+      
+      if (response.statusCode != 200) {
+        throw Exception('Failed to create user document: ${response.statusCode}');
+      }
+      
+      print('DEBUG: User document created/updated successfully via REST API');
+    } catch (e) {
+      print('ERROR: Failed to create user document via REST API: $e');
+      // Don't throw error for auth operations, just log it
+    }
   }
 }

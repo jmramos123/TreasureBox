@@ -64,6 +64,7 @@ class DefaultFirebaseOptions {
     messagingSenderId: '780510325664',
     projectId: 'treasurebox-ead7d',
     storageBucket: 'treasurebox-ead7d.firebasestorage.app',
+    iosClientId: '780510325664-gfpji842g99kic42rv344eqjmmk69ihd.apps.googleusercontent.com',
     iosBundleId: 'com.example.treasurebox',
   );
 
@@ -73,6 +74,7 @@ class DefaultFirebaseOptions {
     messagingSenderId: '780510325664',
     projectId: 'treasurebox-ead7d',
     storageBucket: 'treasurebox-ead7d.firebasestorage.app',
+    iosClientId: '780510325664-gfpji842g99kic42rv344eqjmmk69ihd.apps.googleusercontent.com',
     iosBundleId: 'com.example.treasurebox',
   );
 
@@ -85,4 +87,5 @@ class DefaultFirebaseOptions {
     storageBucket: 'treasurebox-ead7d.firebasestorage.app',
     measurementId: 'G-6Z90TWM4RP',
   );
+
 }
